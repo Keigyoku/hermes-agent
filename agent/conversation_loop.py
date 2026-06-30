@@ -305,6 +305,16 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     if stored_prompt and _stored_prompt_matches_runtime(agent, stored_prompt):
         # Continuing session — reuse the exact system prompt from the
         # previous turn so the Anthropic cache prefix matches.
+        #
+        # Local fix (defense in depth on top of PR #53006): sessions stored
+        # before the build_system_prompt sanitizer fix may have "Hermes Agent"
+        # baked in. Re-sanitize on load for z.ai endpoints so resumed sessions
+        # don't leak the filter-A trigger phrase.
+        try:
+            from agent.system_prompt import _sanitize_zai_prompt_block
+            stored_prompt = _sanitize_zai_prompt_block(agent, stored_prompt)
+        except Exception:
+            pass
         agent._cached_system_prompt = stored_prompt
         return
     if stored_prompt:

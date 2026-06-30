@@ -101,6 +101,13 @@ class _OpenAIProxy:
 OpenAI = _OpenAIProxy()  # module-level name, resolves lazily on call/isinstance
 
 from agent.credential_pool import load_pool
+from agent.provider_client_identity import (
+    build_zai_async_http_client,
+    build_zai_sync_http_client,
+    is_zai_endpoint,
+    merge_zai_opencode_headers,
+    set_merged_header,
+)
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from agent.process_bootstrap import build_keepalive_http_client
 from hermes_cli.config import get_hermes_home
@@ -124,7 +131,14 @@ def _openai_http_client_kwargs(
 
 def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     kwargs = {**_openai_http_client_kwargs(base_url), **kwargs}
-    return OpenAI(api_key=api_key, base_url=base_url, **kwargs)
+    # Wrap with Z.ai OpenCode identity (User-Agent: opencode/1.17.9 + strip
+    # X-Stainless-* fingerprint headers) for api.z.ai / open.bigmodel.cn hosts.
+    # No-op for every other provider. Centralizes what PR #51792 originally
+    # applied at each callsite — since this codebase has already collapsed all
+    # OpenAI(...) construction into this one chokepoint, applying the wrap
+    # here covers every callsite for free.
+    full_kwargs = {"api_key": api_key, "base_url": base_url, **kwargs}
+    return OpenAI(**_with_zai_openai_identity(full_kwargs))
 
 
 # ── Interrupt protection for atomic auxiliary tasks ──────────────────────
@@ -433,10 +447,41 @@ def _apply_user_default_headers(headers: dict | None) -> dict | None:
         return headers
     merged = dict(headers or {})
     for key, value in user_headers.items():
-        if value is None:
-            continue
-        merged[str(key)] = str(value)
+        set_merged_header(merged, key, value)
     return merged or headers
+
+
+def _with_zai_openai_identity(
+    kwargs: Dict[str, Any],
+    *,
+    async_mode: bool = False,
+) -> Dict[str, Any]:
+    """Add Z.ai OpenCode identity and Stainless stripping to OpenAI clients."""
+    base_url = str(kwargs.get("base_url") or "")
+    if not is_zai_endpoint(base_url):
+        return kwargs
+    prepared = dict(kwargs)
+    headers = merge_zai_opencode_headers(
+        base_url,
+        prepared.get("default_headers"),
+    )
+    if headers:
+        prepared["default_headers"] = headers
+    if "http_client" not in prepared:
+        prepared["http_client"] = (
+            build_zai_async_http_client() if async_mode else build_zai_sync_http_client()
+        )
+    return prepared
+
+
+def _new_openai_client(**kwargs):
+    return OpenAI(**_with_zai_openai_identity(kwargs))
+
+
+def _new_async_openai_client(**kwargs):
+    from openai import AsyncOpenAI
+
+    return AsyncOpenAI(**_with_zai_openai_identity(kwargs, async_mode=True))
 
 
 def build_or_headers(or_config: dict | None = None) -> dict:
@@ -3766,8 +3811,6 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     header so the request is routed to Copilot's vision-capable
     infrastructure (otherwise vision payloads silently time out).
     """
-    from openai import AsyncOpenAI
-
     if isinstance(sync_client, CodexAuxiliaryClient):
         return AsyncCodexAuxiliaryClient(sync_client), model
     if isinstance(sync_client, AnthropicAuxiliaryClient):
@@ -3824,7 +3867,7 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
         **_openai_http_client_kwargs(sync_base_url, async_mode=True),
         **async_kwargs,
     }
-    return AsyncOpenAI(**async_kwargs), model
+    return _new_async_openai_client(**async_kwargs), model
 
 
 def _normalize_resolved_model(model_name: Optional[str], provider: str) -> Optional[str]:

@@ -490,6 +490,42 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     for warning in drain_truncation_warnings():
         agent._emit_status(warning)
 
+    # Z.ai/Zhipu Coding Plan returns a bogus HTTP 429 / code 1305 ("temporarily
+    # overloaded") whenever the effective system prompt contains the exact
+    # phrase "Hermes Agent". This is a prompt-level block on Z.ai's side, not
+    # real overload (#47685). The phrase leaks from multiple sources — default
+    # SOUL, ~140 skill files, runtime/help guidance, context files, and the
+    # persisted system_prompt on session resume — so a one-line constant edit
+    # is not enough. Sanitize the fully-assembled prompt, gated to Z.ai/Zhipu
+    # hosts so non-zai providers remain byte-identical.
+    #
+    # Local fix on top of PR #53006: PR's sanitizer only mutates the cache,
+    # but conversation_loop.py:335 assigns the return value to the cache —
+    # overwriting the sanitization. Flow the sanitized value through return
+    # so the caller's own assignment writes the sanitized string.
+    joined = _sanitize_zai_prompt_block(agent, joined)
+
+    return joined
+
+
+def _sanitize_zai_prompt_block(agent: Any, joined: str) -> str:
+    """Rewrite the Z.ai prompt-sensitive phrase and return the sanitized text.
+
+    Returns the sanitized string (or the original if not a z.ai endpoint /
+    no replacement needed). Also mutates ``agent._cached_system_prompt`` so
+    downstream paths that read the cache directly (e.g. chat/completions
+    after a session resume that already populated the cache) see the
+    sanitized form too.
+    """
+    try:
+        base_url = (getattr(agent, "base_url", "") or "").lower()
+        if "api.z.ai" in base_url or "bigmodel.cn" in base_url:
+            sanitized = joined.replace("Hermes Agent", "Hermes framework")
+            if sanitized != joined:
+                agent._cached_system_prompt = sanitized
+                return sanitized
+    except Exception:
+        pass
     return joined
 
 
