@@ -1,21 +1,52 @@
-"""Stdlib document-to-text extraction for ``read_file``.
+"""Document-to-text extraction for ``read_file``.
 
-Supports Jupyter notebooks, DOCX, and XLSX without adding hard dependencies.
-Malformed documents raise :class:`ExtractionError`; callers can then fall back to
-normal text/binary handling.
+Two tiers:
+
+- **Stdlib tier** (``.ipynb`` / ``.docx`` / ``.xlsx``): parsed with the
+  stdlib (``json``, ``zipfile``, ``xml.etree``). Always available; no
+  optional dep required.
+
+- **Markitdown tier** (``.pdf`` / ``.pptx`` / ``.doc``): routed through
+  Microsoft's `markitdown <https://github.com/microsoft/markitdown>`_
+  package via lazy import. Advertised as extractable only when
+  ``markitdown`` is importable so ``read_file`` gracefully falls through
+  to the binary-extension guard when it is not installed.
+
+Malformed documents raise :class:`ExtractionError`; callers can then fall
+back to normal text/binary handling.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import posixpath
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-__all__ = ["EXTRACTABLE_EXTENSIONS", "ExtractionError", "extract_document_text", "is_extractable_document"]
+__all__ = [
+    "EXTRACTABLE_EXTENSIONS",
+    "ExtractionError",
+    "extract_document_text",
+    "is_extractable_document",
+]
 
-EXTRACTABLE_EXTENSIONS = frozenset({".ipynb", ".docx", ".xlsx"})
+logger = logging.getLogger(__name__)
+
+# Stdlib-parsed formats — always advertised.
+_STDLIB_EXTENSIONS = frozenset({".ipynb", ".docx", ".xlsx"})
+
+# Formats routed through Microsoft's ``markitdown`` — only advertised as
+# extractable when the package is importable (see :func:`is_extractable_document`).
+_MARKITDOWN_EXTENSIONS = frozenset({".pdf", ".pptx", ".doc"})
+
+# Full theoretical set — retained for backward compat with the previous
+# ``EXTRACTABLE_EXTENSIONS`` export. Consumers that read this set are
+# advertised the *superset*; runtime availability is gated by
+# :func:`is_extractable_document`.
+EXTRACTABLE_EXTENSIONS = _STDLIB_EXTENSIONS | _MARKITDOWN_EXTENSIONS
+
 MAX_XLSX_BYTES = 50 * 1024 * 1024
 _MAX_XLSX_ROWS_PER_SHEET = 5000
 _MAX_XLSX_COLS = 256
@@ -30,12 +61,41 @@ class ExtractionError(Exception):
     """Raised when a supported-looking document cannot be rendered as text."""
 
 
+def _markitdown_available() -> bool:
+    """Return True when the ``markitdown`` package can be imported.
+
+    Pure availability probe — no I/O, no conversion. Cached by the Python
+    import cache after first call so repeated ``is_extractable_document``
+    calls stay cheap. Never raises.
+    """
+    try:
+        import markitdown  # noqa: F401
+    except ImportError:
+        return False
+    except Exception as exc:  # noqa: BLE001 — partial installs surface odd errors
+        logger.debug("markitdown import raised non-ImportError: %s", exc)
+        return False
+    return True
+
+
 def _extension(path: str) -> str:
     ext = Path(path).suffix.lower()
-    return ext if ext in EXTRACTABLE_EXTENSIONS else ""
+    if ext in _STDLIB_EXTENSIONS:
+        return ext
+    if ext in _MARKITDOWN_EXTENSIONS and _markitdown_available():
+        return ext
+    return ""
 
 
 def is_extractable_document(path: str) -> bool:
+    """Return True when :func:`extract_document_text` should be called for ``path``.
+
+    - Stdlib formats (``.ipynb`` / ``.docx`` / ``.xlsx``) always return True.
+    - Markitdown formats (``.pdf`` / ``.pptx`` / ``.doc``) return True only
+      when the ``markitdown`` package is importable. When it is not, the
+      call gracefully returns False so ``read_file`` falls through to the
+      normal binary-extension guard — no user-visible crash.
+    """
     return bool(_extension(path))
 
 
@@ -47,7 +107,75 @@ def extract_document_text(path: str) -> str:
         return _extract_docx(path)
     if ext == ".xlsx":
         return _extract_xlsx(path)
+    if ext in _MARKITDOWN_EXTENSIONS:
+        return _extract_via_markitdown(path)
+    # Unknown extension OR markitdown extension without the package installed.
+    # Surface a clean ExtractionError so read_file falls through to the
+    # binary/text guard rather than crashing on a KeyError-style path.
+    raw_ext = Path(path).suffix.lower()
+    if raw_ext in _MARKITDOWN_EXTENSIONS:
+        raise ExtractionError(
+            f"Cannot extract {raw_ext} without the `markitdown` package "
+            "(install with `pip install markitdown`)"
+        )
     raise ExtractionError(f"Unsupported document type: {path!r}")
+
+
+def _extract_via_markitdown(path: str) -> str:
+    """Convert a document to text via Microsoft's ``markitdown``.
+
+    Lazy — the import cost lives in the first call to a markitdown-tier
+    format, not at ``read_extract`` module load. Cross-version tolerant:
+    the converter result has been variously named ``text_content``,
+    ``markdown``, and (fallback) its ``str()``.
+
+    Raises :class:`ExtractionError` on:
+
+    - ``markitdown`` not importable (belt-and-suspenders — the caller in
+      :func:`extract_document_text` should have gated on ``_extension``
+      already, but a direct call still gets a clean error).
+    - ``FileNotFoundError`` / ``PermissionError`` from the on-disk read.
+    - Any conversion error raised by markitdown itself, wrapped with the
+      original exception's message.
+
+    Returns the extracted text with a single trailing newline so downstream
+    line-splitting/pagination matches the stdlib parsers.
+    """
+    try:
+        from markitdown import MarkItDown  # type: ignore
+    except ImportError as exc:
+        raise ExtractionError(
+            "markitdown package is not installed — "
+            "run `pip install markitdown`"
+        ) from exc
+
+    if not Path(path).exists():
+        raise ExtractionError(f"File not found: {path!r}")
+
+    try:
+        converter = MarkItDown()
+        result = converter.convert(path)
+    except Exception as exc:  # noqa: BLE001 — markitdown raises many types
+        raise ExtractionError(f"markitdown conversion failed: {exc}") from exc
+
+    for attr in ("text_content", "markdown", "text"):
+        value = getattr(result, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.rstrip("\n") + "\n"
+
+    # Some very-old markitdown releases stringify the result directly.
+    # Only trust ``str(result)`` when the result's class overrides
+    # ``__str__`` — otherwise we'd surface a useless ``<Foo at 0x...>``
+    # repr and mask an actually-empty document.
+    if type(result).__str__ is not object.__str__:
+        try:
+            text = str(result)
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text.strip():
+            return text.rstrip("\n") + "\n"
+
+    raise ExtractionError("markitdown returned an empty document")
 
 
 def _source_text(source) -> str:
